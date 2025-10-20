@@ -1,0 +1,295 @@
+import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+import sqlite3
+from datetime import date
+import random
+import string
+import os
+from duckduckgo_search import DDGS
+
+TOKEN = '8403286221:AAGVNiurA7TpUbT3u4xLwTBjlB0yd6Wv20g'
+bot = telebot.TeleBot(TOKEN)
+
+ADMIN_USERNAME = 'DIOBRINDO'
+admin_id = None
+
+FREE_FORMATS = ['exe', 'msi', 'zip', 'rar', 'dmg']
+PREMIUM_FORMATS = ['exe', 'msi', 'zip', 'rar', '7z', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'ipa', 'iso', 'bin', 'cue', 'torrent', 'tar.gz', 'gz', 'bz2', 'xz', 'appimage', 'snap', 'flatpak', 'jar', 'war', 'nsis', 'innosetup', 'msu', 'cab', 'app']
+
+def init_db():
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS users
+                 (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, queries_today INTEGER DEFAULT 0,
+                  last_query_date TEXT, is_premium INTEGER DEFAULT 0, premium_key TEXT, extra_searches INTEGER DEFAULT 0,
+                  referrals INTEGER DEFAULT 0)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS keys
+                 (key TEXT PRIMARY KEY, max_users INTEGER, used_count INTEGER DEFAULT 0)''')
+    conn.commit()
+    conn.close()
+
+def get_user(user_id):
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return dict(zip(['user_id', 'username', 'first_name', 'queries_today', 'last_query_date', 'is_premium',
+                         'premium_key', 'extra_searches', 'referrals'], row))
+    return None
+
+def add_user(user_id, username, first_name):
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute("INSERT INTO users (user_id, username, first_name) VALUES (?, ?, ?)", (user_id, username, first_name))
+    conn.commit()
+    conn.close()
+
+def update_user(user):
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute("""UPDATE users SET username=?, first_name=?, queries_today=?, last_query_date=?, is_premium=?,
+                 premium_key=?, extra_searches=?, referrals=? WHERE user_id=?""",
+               (user['username'], user['first_name'], user['queries_today'], user['last_query_date'],
+                user['is_premium'], user['premium_key'], user['extra_searches'], user['referrals'], user['user_id']))
+    conn.commit()
+    conn.close()
+
+def get_key(key_str):
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute("SELECT * FROM keys WHERE key=?", (key_str,))
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return dict(zip(['key', 'max_users', 'used_count'], row))
+    return None
+
+def use_key(key_str):
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute("UPDATE keys SET used_count = used_count + 1 WHERE key=?", (key_str,))
+    conn.commit()
+    conn.close()
+
+def check_and_reset(user):
+    today = date.today().isoformat()
+    if user['last_query_date'] != today:
+        user['queries_today'] = 0
+        user['last_query_date'] = today
+    return user
+
+def can_search(user):
+    user = check_and_reset(user)
+    update_user(user)
+    if user['is_premium']:
+        return True
+    total = user['queries_today'] + user['extra_searches']
+    return total < 10
+
+def increment_usage(user):
+    if user['is_premium']:
+        return
+    if user['extra_searches'] > 0:
+        user['extra_searches'] -= 1
+    else:
+        user['queries_today'] += 1
+    update_user(user)
+
+def main_menu(is_admin=False):
+    markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(InlineKeyboardButton('🔍 Search', callback_data='search'))
+    markup.add(InlineKeyboardButton('💎 Premium', callback_data='premium'))
+    markup.add(InlineKeyboardButton('📢 Referrals', callback_data='refer'))
+    markup.add(InlineKeyboardButton('📊 Stats', callback_data='stats'))
+    if is_admin:
+        markup.add(InlineKeyboardButton('⚙️ Admin', callback_data='admin'))
+    return markup
+
+def admin_menu():
+    markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(InlineKeyboardButton('Generate Key', callback_data='gen_key'))
+    return markup
+
+def format_menu(name, user):
+    formats = FREE_FORMATS if not user['is_premium'] else PREMIUM_FORMATS
+    markup = InlineKeyboardMarkup(row_width=3)
+    for i in range(0, len(formats), 3):
+        row = [InlineKeyboardButton(fmt, callback_data=f'format_{name}_{formats[j]}') for j in range(i, min(i+3, len(formats)))]
+        markup.row(*row)
+    return markup
+
+@bot.message_handler(commands=['start'])
+def start_message(message):
+    global admin_id
+    user_id = message.chat.id
+    username = message.from_user.username or ''
+    first_name = message.from_user.first_name
+    user = get_user(user_id)
+    if not user:
+        add_user(user_id, username, first_name)
+        user = {'user_id': user_id, 'username': username, 'first_name': first_name, 'queries_today': 0,
+                'last_query_date': '', 'is_premium': 0, 'premium_key': '', 'extra_searches': 0, 'referrals': 0}
+
+    # Handle referral
+    args = message.text.split()[1:] if len(message.text.split()) > 1 else []
+    if args and args[0].startswith('ref_'):
+        try:
+            referrer_id = int(args[0].split('_')[1])
+            referrer = get_user(referrer_id)
+            if referrer and referrer_id != user_id:
+                referrer['extra_searches'] += 15
+                referrer['referrals'] += 1
+                update_user(referrer)
+                bot.send_message(message.chat.id, "You received 15 extra searches via referral!")
+        except ValueError:
+            pass
+
+    # Set admin and log
+    is_admin = username == ADMIN_USERNAME
+    if is_admin:
+        admin_id = user_id
+        log_msg = f"Admin {first_name} entered the bot."
+    else:
+        log_msg = f"User {first_name} (@{username}) entered the bot."
+    if admin_id:
+        try:
+            bot.send_message(admin_id, log_msg)
+        except telebot.apihelper.ApiException:
+            pass
+
+    bot.send_message(message.chat.id, "Welcome to the Program Search Bot!\nSelect an option:", reply_markup=main_menu(is_admin))
+
+@bot.message_handler(commands=['premium'])
+def premium_command(message):
+    parts = message.text.split()
+    code = parts[1] if len(parts) > 1 else None
+    if code:
+        process_premium_code(message, code)
+    else:
+        bot.send_message(message.chat.id, "To activate premium, reply with the code or use /premium <code>")
+
+def process_premium_code(message, code):
+    key_data = get_key(code)
+    if key_data and key_data['used_count'] < key_data['max_users']:
+        user = get_user(message.chat.id)
+        user['is_premium'] = 1
+        user['premium_key'] = code
+        use_key(code)
+        update_user(user)
+        bot.send_message(message.chat.id, "Premium subscription activated! You now have unlimited searches and advanced features.")
+        bot.send_message(message.chat.id, "Main menu:", reply_markup=main_menu(message.from_user.username == ADMIN_USERNAME))
+    else:
+        bot.send_message(message.chat.id, "Invalid code or key is at maximum capacity.")
+
+@bot.callback_query_handler(func=lambda call: True)
+def callback_handler(call):
+    data = call.data
+    chat_id = call.message.chat.id
+    user = get_user(chat_id)
+    username = user['username']
+    is_admin = username == ADMIN_USERNAME
+    msg_id = call.message.message_id
+
+    if data == 'search':
+        if not can_search(user):
+            bot.answer_callback_query(call.id, "Daily limit reached (10 queries). Use referrals or upgrade to premium.")
+            return
+        bot.edit_message_text("Enter the program name to search for:", chat_id, msg_id)
+        bot.register_next_step_handler(call.message, process_program_name)
+    elif data == 'premium':
+        bot.edit_message_text("Obtain a premium code from @DIOBRINDO and send it via /premium <code> or reply below.", chat_id, msg_id)
+        bot.register_next_step_handler(call.message, lambda m: process_premium_code(m, m.text.strip()))
+    elif data == 'refer':
+        if user['is_premium']:
+            bot.edit_message_text("Premium users do not need referrals.", chat_id, msg_id)
+        else:
+            bot_username = bot.get_me().username
+            ref_link = f"https://t.me/{bot_username}?start=ref_{user['user_id']}"
+            bot.edit_message_text(f"Your referral link:\n{ref_link}\n\nInvite friends to earn 15 extra searches per referral!", chat_id, msg_id)
+    elif data == 'stats':
+        user = check_and_reset(user)
+        text = (f"Queries today: {user['queries_today']}\n"
+                f"Extra searches: {user['extra_searches']}\n"
+                f"Referrals made: {user['referrals']}\n"
+                f"Premium: {'Yes' if user['is_premium'] else 'No'}")
+        bot.edit_message_text(text, chat_id, msg_id)
+    elif data == 'admin' and is_admin:
+        bot.edit_message_text("Admin Panel:", chat_id, msg_id, reply_markup=admin_menu())
+    elif data == 'gen_key' and chat_id == admin_id:
+        bot.send_message(chat_id, "Enter the maximum number of users for this key (1-10):")
+        bot.register_next_step_handler(call.message, process_max_users)
+    elif data.startswith('format_'):
+        parts = data.split('_', 2)
+        name = parts[1]
+        fmt = parts[2]
+        do_search(chat_id, msg_id, name, fmt, user)
+        bot.answer_callback_query(call.id)
+
+def process_program_name(message):
+    name = message.text.strip()
+    if not name:
+        bot.send_message(message.chat.id, "Please enter a valid program name.")
+        return
+    user = get_user(message.chat.id)
+    markup = format_menu(name, user)
+    bot.send_message(message.chat.id, f"Choose a file format for '{name}':", reply_markup=markup)
+
+def do_search(chat_id, msg_id, name, fmt, user):
+    try:
+        with DDGS() as ddgs:
+            query = f"{name} {fmt} download free"
+            max_res = 20 if user['is_premium'] else 5
+            results = list(ddgs.text(query, max_results=max_res))
+        
+        if not results:
+            bot.send_message(chat_id, f"No results found for '{name}' in {fmt} format.")
+            return
+        
+        if not user['is_premium']:
+            top_results = results[:3]
+            text = "Search Results:\n\n"
+            for res in top_results:
+                text += f"• {res['title']}\n{res['href']}\n\n"
+            bot.send_message(chat_id, text)
+        else:
+            html = f"""<html><head><title>Downloads for {name}</title></head>
+                       <body><h1>Downloads for {name} ({fmt})</h1><ul>"""
+            for res in results:
+                html += f"<li><a href='{res['href']}'>{res['title']}</a></li>"
+            html += "</ul></body></html>"
+            filename = 'downloads.html'
+            with open(filename, 'w', encoding='utf-8') as f:
+                f.write(html)
+            with open(filename, 'rb') as f:
+                bot.send_document(chat_id, f, caption=f"Full download links for {name} ({fmt}) - Premium enhanced search.")
+            os.remove(filename)
+        
+        increment_usage(user)
+    except Exception as e:
+        bot.send_message(chat_id, "Search failed. Please try again later.")
+
+def process_max_users(message):
+    if message.chat.id != admin_id:
+        return
+    try:
+        max_u = int(message.text.strip())
+        if 1 <= max_u <= 10:
+            key = ''.join(random.choices(string.ascii_letters, k=12))
+            conn = sqlite3.connect('bot.db')
+            c = conn.cursor()
+            c.execute("INSERT INTO keys (key, max_users) VALUES (?, ?)", (key, max_u))
+            conn.commit()
+            conn.close()
+            bot.send_message(message.chat.id, f"Generated premium key: `{key}`\nMax users: {max_u}", parse_mode='Markdown')
+        else:
+            bot.send_message(message.chat.id, "Invalid range. Must be 1-10.")
+    except ValueError:
+        bot.send_message(message.chat.id, "Invalid number. Enter 1-10.")
+    bot.send_message(message.chat.id, "Admin Panel:", reply_markup=admin_menu())
+
+if __name__ == '__main__':
+    init_db()
+    print("Bot started...")
+    bot.polling(none_stop=True)
